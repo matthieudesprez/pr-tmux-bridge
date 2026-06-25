@@ -241,6 +241,20 @@ def find_repo_root(owner: str, repo: str) -> str | None:
     return None
 
 
+def _worktree_path_for_branch(repo_root: str, branch: str) -> str | None:
+    """Path of the worktree (main or linked) that has `branch` checked out, or None."""
+    result = _run(["git", "-C", repo_root, "worktree", "list", "--porcelain"], check=False)
+    if result.returncode != 0:
+        return None
+    current: str | None = None
+    for line in result.stdout.splitlines():
+        if line.startswith("worktree "):
+            current = line[len("worktree ") :]
+        elif line == f"branch refs/heads/{branch}":
+            return current
+    return None
+
+
 def ensure_local_branch_tracks_remote(repo_root: str, branch: str) -> None:
     """Make sure `repo_root` has a local branch named `branch` tracking origin/<branch>.
 
@@ -252,6 +266,10 @@ def ensure_local_branch_tracks_remote(repo_root: str, branch: str) -> None:
     - Creates a local tracking branch if missing.
     - Fast-forwards an existing local branch only if it's strictly an ancestor of
       origin/<branch> (never overwrites diverged local work).
+    - When the branch is already checked out in a worktree, git refuses `git branch -f`,
+      so we fast-forward inside that worktree via `git merge --ff-only` instead. This is
+      done tolerantly: a dirty or diverged worktree leaves the existing checkout untouched
+      rather than aborting the spawn (the create command will still attach a session to it).
     """
     subprocess.run(
         ["git", "-C", repo_root, "fetch", "origin", branch],
@@ -281,13 +299,28 @@ def ensure_local_branch_tracks_remote(repo_root: str, branch: str) -> None:
         ).returncode
         == 0
     )
-    if local_is_ancestor:
-        subprocess.run(
-            ["git", "-C", repo_root, "branch", "-f", branch, f"origin/{branch}"],
-            capture_output=True,
-            text=True,
-            check=True,
+    if not local_is_ancestor:
+        return
+    worktree_path = _worktree_path_for_branch(repo_root, branch)
+    if worktree_path:
+        # Branch is checked out somewhere; `git branch -f` would fail. Fast-forward in place.
+        result = _run(
+            ["git", "-C", worktree_path, "merge", "--ff-only", f"origin/{branch}"], check=False
         )
+        if result.returncode != 0:
+            LOG.warning(
+                "could not fast-forward worktree %s to origin/%s: %s",
+                worktree_path,
+                branch,
+                (result.stderr or "").strip(),
+            )
+        return
+    subprocess.run(
+        ["git", "-C", repo_root, "branch", "-f", branch, f"origin/{branch}"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
 
 
 def build_create_argv(command: str, branch: str, repo_root: str) -> list[str]:
@@ -295,14 +328,24 @@ def build_create_argv(command: str, branch: str, repo_root: str) -> list[str]:
     return [token.replace("{branch}", branch).replace("{repo_root}", repo_root) for token in shlex.split(command)]
 
 
-def create_session(command: str, repo_root: str, branch: str, timeout_s: float = 8.0) -> str | None:
-    """Provision a worktree + tmux session for `branch`, returning the tmux session name.
+def start_session_in_worktree(worktree_path: str, branch: str) -> str | None:
+    """Start a detached tmux session in an existing worktree, returning its name.
 
-    Runs `command` with cwd=repo_root, then polls until the session shows up (a provisioner
-    may register the tmux session asynchronously after creating the worktree).
+    Used when a worktree already exists but its tmux session is gone. The session name is
+    derived from the branch; the daemon finds sessions by checkout path (not name), so this
+    name need not match whatever convention the provisioner uses.
     """
-    ensure_local_branch_tracks_remote(repo_root, branch)
-    _run(build_create_argv(command, branch, repo_root), cwd=repo_root, env=create_command_env())
+    name = branch.replace("/", "-")
+    _run(["tmux", "new-session", "-d", "-s", name, "-c", worktree_path], check=False)
+    return find_session_for_branch(branch)
+
+
+def _poll_for_session(branch: str, timeout_s: float) -> str | None:
+    """Poll until a tmux session for `branch` appears, or the timeout elapses.
+
+    A provisioner may register the tmux session asynchronously after creating the worktree,
+    so the session isn't guaranteed to exist the instant the create command returns.
+    """
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         session = find_session_for_branch(branch)
@@ -310,6 +353,36 @@ def create_session(command: str, repo_root: str, branch: str, timeout_s: float =
             return session
         time.sleep(0.3)
     return None
+
+
+def create_session(command: str, repo_root: str, branch: str, timeout_s: float = 8.0) -> str | None:
+    """Provision a worktree + tmux session for `branch`, returning the tmux session name.
+
+    Runs `command` with cwd=repo_root, then polls until the session shows up.
+
+    When a worktree for `branch` already exists but its tmux session is gone, the command is
+    still run so an idempotent provisioner (e.g. `sarj create ... --reuse-existing`) rebuilds
+    the configured session layout instead of a bare one. If the provisioner is not idempotent
+    and errors on the existing worktree, the daemon falls back to starting a bare session in
+    that worktree so the spawn still succeeds.
+    """
+    ensure_local_branch_tracks_remote(repo_root, branch)
+    existing_worktree = _worktree_path_for_branch(repo_root, branch)
+    if existing_worktree:
+        session = find_session_for_branch(branch)
+        if session:
+            return session
+        try:
+            _run(build_create_argv(command, branch, repo_root), cwd=repo_root, env=create_command_env())
+        except subprocess.CalledProcessError as exc:
+            LOG.info(
+                "create command did not handle existing worktree (%s); starting a bare session",
+                (exc.stderr or "").strip(),
+            )
+            return start_session_in_worktree(existing_worktree, branch)
+        return _poll_for_session(branch, timeout_s) or start_session_in_worktree(existing_worktree, branch)
+    _run(build_create_argv(command, branch, repo_root), cwd=repo_root, env=create_command_env())
+    return _poll_for_session(branch, timeout_s)
 
 
 class Handler(BaseHTTPRequestHandler):
