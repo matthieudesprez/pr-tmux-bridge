@@ -51,6 +51,15 @@ SETTING_DEFAULTS = {
 LOG = logging.getLogger("pr-tmux-bridge")
 
 
+class BranchNotFound(Exception):
+    """The branch exists neither on origin nor locally, so no worktree can be built for it."""
+
+    def __init__(self, branch: str, detail: str = "") -> None:
+        super().__init__(f"branch not found: {branch}")
+        self.branch = branch
+        self.detail = detail
+
+
 def _read_config_file() -> dict[str, str]:
     """Parse the config file (KEY=value lines, # comments). Empty dict if absent."""
     values: dict[str, str] = {}
@@ -180,17 +189,35 @@ def focus_terminal() -> None:
     )
 
 
-def attach_session(session: str) -> None:
-    """Switch the attached tmux client to `session`, or spawn a new terminal window if none."""
+def session_exists(session: str) -> bool:
+    """True if tmux knows a session by exactly this name (`=` disables prefix matching)."""
+    return _run(["tmux", "has-session", "-t", f"={session}"], check=False).returncode == 0
+
+
+def attach_session(session: str, branch: str | None = None) -> str:
+    """Switch the attached tmux client to `session`, or spawn a new terminal window if none.
+
+    Returns the session name actually targeted. A provisioner may rename the session just
+    after creating it (e.g. prefixing a status dot), so a name captured moments earlier can
+    already be stale; when `branch` is given we re-resolve rather than silently failing to
+    switch. Names are passed with a `=` prefix so tmux matches them exactly instead of
+    falling back to prefix/glob matching onto some other session.
+    """
+    if branch and not session_exists(session):
+        refreshed = find_session_for_branch(branch)
+        if refreshed:
+            LOG.info("session %r was renamed to %r; attaching to the current name", session, refreshed)
+            session = refreshed
     if has_attached_client():
-        _run(["tmux", "switch-client", "-t", session], check=False)
+        _run(["tmux", "switch-client", "-t", f"={session}"], check=False)
         focus_terminal()
-        return
+        return session
     # No attached client: open a new terminal window running `tmux attach`.
     subprocess.run(
-        ["open", "-na", setting("TERMINAL_APP"), "--args", "-e", f"tmux attach -t {session}"],
+        ["open", "-na", setting("TERMINAL_APP"), "--args", "-e", f"tmux attach -t {shlex.quote(session)}"],
         check=False,
     )
+    return session
 
 
 def read_pr_status(owner: str, repo: str, number: int) -> tuple[str, str | None]:
@@ -255,42 +282,56 @@ def _worktree_path_for_branch(repo_root: str, branch: str) -> str | None:
     return None
 
 
+def _ref_exists(repo_root: str, ref: str) -> bool:
+    return (
+        subprocess.run(
+            ["git", "-C", repo_root, "show-ref", "--verify", "--quiet", ref], check=False
+        ).returncode
+        == 0
+    )
+
+
 def ensure_local_branch_tracks_remote(repo_root: str, branch: str) -> None:
-    """Make sure `repo_root` has a local branch named `branch` tracking origin/<branch>.
+    """Make sure `repo_root` has a local branch named `branch`, synced to origin when possible.
 
     Runs before the create command so that a `git worktree add <branch>` checks out the
     PR's actual commits. Without an existing local branch, a provisioner may instead create
     a fresh branch off the default base (e.g. origin/main), losing the PR's work.
 
-    - Fetches origin/<branch> to ensure the remote tracking ref is current.
-    - Creates a local tracking branch if missing.
+    - Fetches origin/<branch> to refresh the remote tracking ref. A failing fetch is not
+      fatal: a merged PR usually has its remote branch deleted, yet the local branch and
+      remote-tracking ref still hold the commits, which is all a respawn needs.
+    - Creates a local branch if missing, from origin/<branch> when that ref is available.
     - Fast-forwards an existing local branch only if it's strictly an ancestor of
-      origin/<branch> (never overwrites diverged local work).
+      origin/<branch> (never overwrites diverged local work), and only when the fetch
+      succeeded, since a stale tracking ref is not something to sync to.
     - When the branch is already checked out in a worktree, git refuses `git branch -f`,
       so we fast-forward inside that worktree via `git merge --ff-only` instead. This is
       done tolerantly: a dirty or diverged worktree leaves the existing checkout untouched
       rather than aborting the spawn (the create command will still attach a session to it).
+
+    Raises BranchNotFound when neither the remote nor any local ref can supply the branch.
     """
-    subprocess.run(
-        ["git", "-C", repo_root, "fetch", "origin", branch],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    local_exists = (
-        subprocess.run(
-            ["git", "-C", repo_root, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"],
-            check=False,
-        ).returncode
-        == 0
-    )
+    fetch = _run(["git", "-C", repo_root, "fetch", "origin", branch], check=False)
+    remote_available = fetch.returncode == 0
+    if not remote_available:
+        LOG.info(
+            "could not fetch origin/%s (%s); falling back to local refs",
+            branch,
+            (fetch.stderr or "").strip(),
+        )
+    local_exists = _ref_exists(repo_root, f"refs/heads/{branch}")
     if not local_exists:
+        if not _ref_exists(repo_root, f"refs/remotes/origin/{branch}"):
+            raise BranchNotFound(branch, (fetch.stderr or "").strip())
         subprocess.run(
             ["git", "-C", repo_root, "branch", "--track", branch, f"origin/{branch}"],
             capture_output=True,
             text=True,
             check=True,
         )
+        return
+    if not remote_available:
         return
     local_is_ancestor = (
         subprocess.run(
@@ -475,7 +516,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json(502, {"error": "gh pr view failed", "stderr": exc.stderr})
             return
         if session:
-            attach_session(session)
+            session = attach_session(session, branch)
             self._json(200, {"found": True, "branch": branch, "session": session})
         else:
             self._json(200, {"found": False, "branch": branch})
@@ -508,6 +549,18 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             session = create_session(command, repo_root, branch)
+        except BranchNotFound as exc:
+            LOG.error("cannot spawn %s: %s", exc.branch, exc.detail or "no remote or local ref")
+            self._json(
+                404,
+                {
+                    "error": "branch not found on origin or locally",
+                    "branch": exc.branch,
+                    "detail": exc.detail,
+                    "hint": "the remote branch was likely deleted after merge and no local copy remains",
+                },
+            )
+            return
         except subprocess.CalledProcessError as exc:
             LOG.error("create command failed: %s", (exc.stderr or "").strip())
             self._json(502, {"error": "create command failed", "stderr": exc.stderr})
@@ -515,7 +568,7 @@ class Handler(BaseHTTPRequestHandler):
         if not session:
             self._json(500, {"error": "session not found after create", "branch": branch})
             return
-        attach_session(session)
+        session = attach_session(session, branch)
         self._json(200, {"spawned": True, "branch": branch, "session": session, "repo_root": repo_root})
 
     def log_message(self, fmt: str, *args) -> None:  # noqa: A003
