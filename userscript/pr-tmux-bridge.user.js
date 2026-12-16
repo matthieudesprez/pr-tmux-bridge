@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PR → tmux bridge
 // @namespace    https://github.com/matthieudesprez/pr-tmux-bridge
-// @version      0.4.0
+// @version      0.5.0
 // @description  Jump from a GitHub PR or a Slack thread to its tmux session, or spawn a worktree session.
 // @match        https://github.com/*/*/pull/*
 // @match        https://app.slack.com/*
@@ -196,6 +196,10 @@
 
 	function slackMain() {
 		const ITEM_CLASS = "pr-tmux-bridge-slack-item";
+		const TOOLBAR_CLASS = "pr-tmux-bridge-slack-toolbar";
+		const MORE_ACTIONS_SELECTOR = '[data-qa="more_message_actions"], button[aria-label="More actions"]';
+		const STATUS_CACHE_MS = 10000;
+		const statusCache = new Map();
 		const MESSAGE_SELECTOR =
 			'[data-qa="message_container"], [data-msg-ts], .c-message_kit__background, [role="listitem"]';
 		const MENU_OPEN_WINDOW_MS = 3000;
@@ -300,18 +304,67 @@
 				item.style.background = "";
 			});
 			item.addEventListener("click", (event) => onSlackClick(event, info), true);
-			callDaemon(`/slack/status/${info.channel}/${info.threadTs}`)
-				.then((data) => {
-					dot.style.color = data.found ? DOT_COLORS.found : DOT_COLORS.absent;
-					item.title = data.found
-						? `jump to ${data.session}`
-						: "no session for this thread: click to spawn one";
-				})
-				.catch((err) => {
-					dot.style.color = DOT_COLORS.error;
-					item.title = `pr-tmux-bridge: ${err.message}`;
-				});
+			showStatus(info, (color, title) => {
+				dot.style.color = color;
+				item.title = title;
+			});
 			return row;
+		}
+
+		function threadStatus(info) {
+			const key = `${info.channel}/${info.threadTs}`;
+			const cached = statusCache.get(key);
+			if (cached && Date.now() - cached.at < STATUS_CACHE_MS) return cached.promise;
+			const promise = callDaemon(`/slack/status/${key}`);
+			statusCache.set(key, { at: Date.now(), promise });
+			promise.catch(() => statusCache.delete(key));
+			return promise;
+		}
+
+		function showStatus(info, apply) {
+			threadStatus(info)
+				.then((data) =>
+					data.found
+						? apply(DOT_COLORS.found, `tmux: jump to ${data.session}`)
+						: apply(DOT_COLORS.absent, "tmux: no session for this thread, click to spawn one"),
+				)
+				.catch((err) => apply(DOT_COLORS.error, `pr-tmux-bridge: ${err.message}`));
+		}
+
+		function buildToolbarButton(moreButton, info) {
+			const button = moreButton.cloneNode(false);
+			for (const name of ["id", "data-qa", "aria-haspopup", "aria-expanded", "aria-describedby"]) {
+				button.removeAttribute(name);
+			}
+			for (const name of [...button.classList]) {
+				if (/highlight|hover|active|selected|focus/.test(name)) button.classList.remove(name);
+			}
+			button.classList.add(TOOLBAR_CLASS);
+			button.setAttribute("aria-label", "Open in tmux");
+			button.innerHTML =
+				'<svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" ' +
+				'stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+				'<rect x="2.5" y="3.5" width="15" height="13" rx="2"/><path d="M6 8l2.5 2L6 12M10.5 12.5h3.5"/></svg>';
+			button.addEventListener("click", (event) => onSlackClick(event, info), true);
+			showStatus(info, (color, title) => {
+				button.style.color = color === DOT_COLORS.absent ? "" : color;
+				button.title = title;
+			});
+			return button;
+		}
+
+		function injectIntoToolbars() {
+			for (const moreButton of document.querySelectorAll(MORE_ACTIONS_SELECTOR)) {
+				if (moreButton.classList.contains(TOOLBAR_CLASS)) continue;
+				const wrapper = moreButton.parentElement;
+				if (!wrapper) continue;
+				const anchor = wrapper.children.length === 1 && wrapper.parentElement ? wrapper : moreButton;
+				if (anchor.parentElement.querySelector(`.${TOOLBAR_CLASS}`)) continue;
+				const message = moreButton.closest(MESSAGE_SELECTOR) || hoveredMessage;
+				const info = message && messageInfo(message);
+				if (!info) continue;
+				anchor.before(buildToolbarButton(moreButton, info));
+			}
 		}
 
 		function closeMenu() {
@@ -322,7 +375,8 @@
 		async function onSlackClick(event, info) {
 			event.preventDefault();
 			event.stopPropagation();
-			closeMenu();
+			if (menuIsOpen()) closeMenu();
+			statusCache.delete(`${info.channel}/${info.threadTs}`);
 			const query = new URLSearchParams({ slug: info.slug, permalink: info.permalink });
 			try {
 				await callDaemon(`/slack/open/${info.channel}/${info.threadTs}?${query}`);
@@ -347,7 +401,10 @@
 			}
 		}
 
-		new MutationObserver(injectIntoMenus).observe(document.body, { childList: true, subtree: true });
+		new MutationObserver(() => {
+			injectIntoMenus();
+			injectIntoToolbars();
+		}).observe(document.body, { childList: true, subtree: true });
 	}
 
 	const observer = new MutationObserver(() => inject());

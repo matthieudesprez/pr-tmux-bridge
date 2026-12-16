@@ -64,9 +64,14 @@ so future versions land with one "Check for userscript updates" click.
 
 ## Slack threads
 
-On `app.slack.com`, the message menu (the `⋮` button or a right click) gets a
-`● tmux` entry under "Copy link". The dot is green when the thread already has
-a session. Clicking it jumps to that session, or spawns one first:
+On `app.slack.com`, two places open a thread's session:
+
+- the hover toolbar of a message gets a terminal icon left of `⋮`, green when
+  the thread already has a session
+- the message menu (the `⋮` button or a right click) gets a `● tmux` entry
+  under "Copy link", with the same status dot
+
+Clicking either jumps to that session, or spawns one first:
 
 - the session opens in the clone of `SLACK_REPO`, on a new branch named
   `slack/<first words of the message>-<thread microseconds>`
@@ -83,8 +88,8 @@ SLACK_REPO=lizy-lab/lizy-backend
 SLACK_CREATE_COMMAND=sarj create {branch} --no-attach --args {prompt}
 ```
 
-The entry is built by cloning Slack's own "Copy link" item, so a Slack markup
-change can hide it; the thread id itself comes from the message's timestamp
+Both are built by cloning Slack's own "Copy link" item and `⋮` button, so a
+Slack markup change can hide them; the thread id itself comes from the message's timestamp
 link.
 
 ## Provisioning command
