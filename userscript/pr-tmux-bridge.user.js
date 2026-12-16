@@ -1,9 +1,10 @@
 // ==UserScript==
 // @name         PR → tmux bridge
 // @namespace    https://github.com/matthieudesprez/pr-tmux-bridge
-// @version      0.3.1
-// @description  Jump from a GitHub PR to its tmux session, or spawn a worktree session.
+// @version      0.4.0
+// @description  Jump from a GitHub PR or a Slack thread to its tmux session, or spawn a worktree session.
 // @match        https://github.com/*/*/pull/*
+// @match        https://app.slack.com/*
 // @run-at       document-idle
 // @grant        GM.xmlHttpRequest
 // @grant        GM_xmlhttpRequest
@@ -82,6 +83,11 @@
 				ontimeout: () => reject(new Error(`timeout contacting ${url}`)),
 			});
 		});
+	}
+
+	if (location.host === "app.slack.com") {
+		slackMain();
+		return;
 	}
 
 	function setDot(button, state) {
@@ -186,6 +192,162 @@
 		button.dataset.prKey = prKey;
 		target.appendChild(button);
 		refreshStatus(button, pr);
+	}
+
+	function slackMain() {
+		const ITEM_CLASS = "pr-tmux-bridge-slack-item";
+		const MESSAGE_SELECTOR =
+			'[data-qa="message_container"], [data-msg-ts], .c-message_kit__background, [role="listitem"]';
+		const MENU_OPEN_WINDOW_MS = 3000;
+		let hoveredMessage = null;
+		let clickedMessage = null;
+		let clickedAt = 0;
+
+		const menuIsOpen = () => document.querySelector('[role="menu"]') !== null;
+
+		document.addEventListener(
+			"mouseover",
+			(event) => {
+				if (menuIsOpen() || !(event.target instanceof Element)) return;
+				const message = event.target.closest(MESSAGE_SELECTOR);
+				if (message) hoveredMessage = message;
+			},
+			true,
+		);
+
+		const rememberMessage = (event) => {
+			if (!(event.target instanceof Element)) return;
+			if (event.target.closest('[role="menu"]')) return;
+			clickedMessage = event.target.closest(MESSAGE_SELECTOR) || hoveredMessage;
+			clickedAt = Date.now();
+		};
+		document.addEventListener("pointerdown", rememberMessage, true);
+		document.addEventListener("contextmenu", rememberMessage, true);
+
+		function parseArchiveLink(anchor) {
+			if (!anchor) return null;
+			const url = new URL(anchor.getAttribute("href"), location.href);
+			const match = url.pathname.match(/\/archives\/([A-Z0-9]+)\/p(\d{10})(\d{6})/);
+			if (!match || !url.host.endsWith(".slack.com")) return null;
+			return {
+				origin: url.origin,
+				channel: match[1],
+				ts: `${match[2]}.${match[3]}`,
+				threadTs: url.searchParams.get("thread_ts"),
+			};
+		}
+
+		function threadFromLocation() {
+			const match = location.pathname.match(/\/thread\/([A-Z0-9]+)-(\d{10}\.\d{6})/);
+			return match ? { channel: match[1], threadTs: match[2] } : null;
+		}
+
+		function messageInfo(message) {
+			const holder = message.closest("[data-msg-ts]") || message.querySelector("[data-msg-ts]");
+			const link = parseArchiveLink(
+				message.querySelector("a.c-timestamp[href*='/archives/']") ||
+					message.querySelector("a[href*='/archives/']"),
+			);
+			const channel = holder?.getAttribute("data-msg-channel-id") || link?.channel;
+			const ts = holder?.getAttribute("data-msg-ts") || link?.ts;
+			if (!channel || !ts) return null;
+			const inThreadPane = message.closest('[data-qa="threads_flexpane"], .p-flexpane, .p-threads_flexpane');
+			const openThread = threadFromLocation();
+			const threadTs =
+				link?.threadTs ||
+				(inThreadPane && openThread && openThread.channel === channel ? openThread.threadTs : ts);
+			const permalink = link
+				? `${link.origin}/archives/${channel}/p${threadTs.replace(".", "")}`
+				: "";
+			const text =
+				message.querySelector('[data-qa="message-text"], .p-rich_text_section, .c-message__body')
+					?.textContent || "";
+			const slug = text.trim().split(/\s+/).slice(0, 6).join(" ");
+			return { channel, threadTs, permalink, slug };
+		}
+
+		function setText(root, from, to) {
+			const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+			for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+				if (node.textContent.trim() === from) node.textContent = to;
+			}
+		}
+
+		function buildItem(copyRow, copyItem, info) {
+			const row = copyRow.cloneNode(true);
+			for (const element of [row, ...row.querySelectorAll("*")]) {
+				element.removeAttribute("id");
+				for (const name of [...element.classList]) {
+					if (/highlight|hover|active|selected|focus/.test(name)) element.classList.remove(name);
+				}
+			}
+			const item = row.matches('[role="menuitem"]') ? row : row.querySelector('[role="menuitem"]');
+			setText(row, copyItem.textContent.match(/Copy link/)[0], "tmux");
+			setText(row, "L", "");
+			const dot = document.createElement("span");
+			dot.textContent = "●";
+			dot.style.color = DOT_COLORS.pending;
+			dot.style.width = "20px";
+			dot.style.display = "inline-block";
+			dot.style.textAlign = "center";
+			const icon = row.querySelector("svg");
+			if (icon) icon.replaceWith(dot);
+			row.classList.add(ITEM_CLASS);
+			item.addEventListener("mouseenter", () => {
+				item.style.background = "rgba(29, 155, 209, 0.35)";
+			});
+			item.addEventListener("mouseleave", () => {
+				item.style.background = "";
+			});
+			item.addEventListener("click", (event) => onSlackClick(event, info), true);
+			callDaemon(`/slack/status/${info.channel}/${info.threadTs}`)
+				.then((data) => {
+					dot.style.color = data.found ? DOT_COLORS.found : DOT_COLORS.absent;
+					item.title = data.found
+						? `jump to ${data.session}`
+						: "no session for this thread: click to spawn one";
+				})
+				.catch((err) => {
+					dot.style.color = DOT_COLORS.error;
+					item.title = `pr-tmux-bridge: ${err.message}`;
+				});
+			return row;
+		}
+
+		function closeMenu() {
+			const target = document.activeElement || document.body;
+			target.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", keyCode: 27, bubbles: true }));
+		}
+
+		async function onSlackClick(event, info) {
+			event.preventDefault();
+			event.stopPropagation();
+			closeMenu();
+			const query = new URLSearchParams({ slug: info.slug, permalink: info.permalink });
+			try {
+				await callDaemon(`/slack/open/${info.channel}/${info.threadTs}?${query}`);
+			} catch (err) {
+				alert(`pr-tmux-bridge: ${err.message}`);
+			}
+		}
+
+		function injectIntoMenus() {
+			if (!clickedMessage || Date.now() - clickedAt > MENU_OPEN_WINDOW_MS) return;
+			for (const menu of document.querySelectorAll('[role="menu"]')) {
+				if (menu.querySelector(`.${ITEM_CLASS}`)) continue;
+				const copyItem = [...menu.querySelectorAll('[role="menuitem"]')].find((element) =>
+					/^\s*Copy link/.test(element.textContent),
+				);
+				if (!copyItem) continue;
+				const info = messageInfo(clickedMessage);
+				if (!info) continue;
+				const parent = copyItem.parentElement;
+				const copyRow = parent?.getAttribute("role") === "presentation" ? parent : copyItem;
+				copyRow.after(buildItem(copyRow, copyItem, info));
+			}
+		}
+
+		new MutationObserver(injectIntoMenus).observe(document.body, { childList: true, subtree: true });
 	}
 
 	const observer = new MutationObserver(() => inject());

@@ -7,6 +7,10 @@ Endpoints (GET, JSON responses):
     /status/<owner>/<repo>/<number>          -> {found, branch} read-only, no side effects
     /open-pr/<owner>/<repo>/<number>         -> resolve PR branch, attach to tmux if found
     /spawn/<owner>/<repo>/<branch>           -> create worktree + tmux session, then attach
+    /slack/status/<channel>/<thread_ts>      -> {found, session} for a Slack thread, read-only
+    /slack/open/<channel>/<thread_ts>        -> attach to the thread's session, or spawn one first
+                                                (query: slug, permalink)
+
 
 All endpoints except /health and /userscript.js require the X-PR-Tmux-Token header.
 
@@ -31,7 +35,7 @@ import subprocess
 import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 PORT = 47811
 CONFIG_DIR = os.path.expanduser("~/.config/pr-tmux-bridge")
@@ -47,7 +51,21 @@ SETTING_DEFAULTS = {
     "WORKSPACE": "~/workspace",  # os.pathsep-separated search roots
     "WORKTREE_BASE": "~/wt",  # consumed by the create command, not the daemon
     "REPOS": "{}",  # JSON map {"owner/repo": "/path/to/clone"}
+    "SLACK_REPO": "",  # owner/repo that a Slack thread session opens in
+    "SLACK_CREATE_COMMAND": "",  # falls back to CREATE_COMMAND; may use {prompt}
+    "SLACK_PROMPT": (
+        "#sarj name={name}\\n"
+        "Read the Slack thread {permalink} (channel {channel}, thread_ts {thread_ts}) with the Slack read "
+        "tools. Summarize what it reports or asks, check the code it touches, and propose what to do next. "
+        "Do not post anything to Slack."
+    ),
 }
+SLACK_THREAD_OPTION = "@slack_thread"
+SLACK_CHANNEL_PATTERN = re.compile(r"^[A-Z0-9]{6,20}$")
+SLACK_TS_PATTERN = re.compile(r"^\d{10}\.\d{6}$")
+SLACK_PERMALINK_PATTERN = re.compile(
+    r"^https://[a-z0-9-]+\.slack\.com/archives/[A-Z0-9]+/p\d{16}(\?thread_ts=\d{10}\.\d{6}(&cid=[A-Z0-9]+)?)?$"
+)
 LOG = logging.getLogger("pr-tmux-bridge")
 
 
@@ -364,9 +382,12 @@ def ensure_local_branch_tracks_remote(repo_root: str, branch: str) -> None:
     )
 
 
-def build_create_argv(command: str, branch: str, repo_root: str) -> list[str]:
-    """Split `command` and substitute {branch}/{repo_root} as whole argv tokens (no shell)."""
-    return [token.replace("{branch}", branch).replace("{repo_root}", repo_root) for token in shlex.split(command)]
+def build_create_argv(command: str, branch: str, repo_root: str, prompt: str = "") -> list[str]:
+    """Split `command` and substitute {branch}/{repo_root}/{prompt} inside argv tokens (no shell)."""
+    return [
+        token.replace("{branch}", branch).replace("{repo_root}", repo_root).replace("{prompt}", prompt)
+        for token in shlex.split(command)
+    ]
 
 
 def start_session_in_worktree(worktree_path: str, branch: str) -> str | None:
@@ -426,6 +447,76 @@ def create_session(command: str, repo_root: str, branch: str, timeout_s: float =
     return _poll_for_session(branch, timeout_s)
 
 
+def slack_thread_key(channel: str, thread_ts: str) -> str:
+    return f"{channel}/{thread_ts}"
+
+
+def find_session_for_slack_thread(thread_key: str) -> str | None:
+    """Return the tmux session tagged with this Slack thread, or None.
+
+    The tag is a tmux user option set on the session at spawn time. It survives the renames a
+    provisioner applies (status emoji prefixes) and dies with the tmux server.
+    """
+    result = _run(
+        [
+            "tmux",
+            "list-sessions",
+            "-F",
+            f"#{{session_name}}\t#{{{SLACK_THREAD_OPTION}}}",
+        ],
+        check=False,
+    )
+    if result.returncode != 0:
+        return None
+    for line in result.stdout.splitlines():
+        name, _, tag = line.partition("\t")
+        if name and tag == thread_key:
+            return name
+    return None
+
+
+def slack_branch_name(slug: str, thread_ts: str) -> str:
+    """Branch for a thread session: a readable slug plus the thread's microseconds for uniqueness."""
+    words = re.sub(r"[^a-z0-9]+", "-", slug.lower()).strip("-")[:40].strip("-") or "thread"
+    return f"slack/{words}-{thread_ts.split('.')[1]}"
+
+
+def build_slack_prompt(branch: str, channel: str, thread_ts: str, permalink: str) -> str:
+    template = setting("SLACK_PROMPT").replace("\\n", "\n")
+    return template.format(
+        name=branch.removeprefix("slack/"),
+        permalink=permalink or "(no permalink)",
+        channel=channel,
+        thread_ts=thread_ts,
+    )
+
+
+def spawn_slack_session(repo_root: str, branch: str, prompt: str, thread_key: str) -> str | None:
+    """Provision a session for a Slack thread on a new branch, then tag it with the thread."""
+    command = setting("SLACK_CREATE_COMMAND") or load_create_command() or ""
+    session = find_session_for_branch(branch)
+    if not session:
+        _run(
+            build_create_argv(command, branch, repo_root, prompt),
+            cwd=repo_root,
+            env=create_command_env(),
+        )
+        session = _poll_for_session(branch, timeout_s=8.0)
+    if session:
+        _run(
+            [
+                "tmux",
+                "set-option",
+                "-t",
+                f"={session}",
+                SLACK_THREAD_OPTION,
+                thread_key,
+            ],
+            check=False,
+        )
+    return session
+
+
 class Handler(BaseHTTPRequestHandler):
     def _json(self, status: int, payload: dict) -> None:
         body = json.dumps(payload).encode()
@@ -483,6 +574,16 @@ class Handler(BaseHTTPRequestHandler):
         match = re.match(r"^/spawn/([^/]+)/([^/]+)/(.+)$", path)
         if match:
             self._spawn(match.group(1), match.group(2), unquote(match.group(3)))
+            return
+
+        match = re.match(r"^/slack/(status|open)/([^/]+)/([^/]+)$", path)
+        if match:
+            self._slack(
+                match.group(1),
+                match.group(2),
+                match.group(3),
+                parse_qs(urlparse(self.path).query),
+            )
             return
 
         self._json(404, {"error": "not found"})
@@ -570,6 +671,52 @@ class Handler(BaseHTTPRequestHandler):
             return
         session = attach_session(session, branch)
         self._json(200, {"spawned": True, "branch": branch, "session": session, "repo_root": repo_root})
+
+    def _slack(self, action: str, channel: str, thread_ts: str, query: dict[str, list[str]]) -> None:
+        if not SLACK_CHANNEL_PATTERN.match(channel) or not SLACK_TS_PATTERN.match(thread_ts):
+            self._json(400, {"error": "invalid channel or thread_ts"})
+            return
+        thread_key = slack_thread_key(channel, thread_ts)
+        session = find_session_for_slack_thread(thread_key)
+        if action == "status" or session:
+            if session and action == "open":
+                session = attach_session(session)
+            self._json(200, {"found": bool(session), "session": session})
+            return
+        self._spawn_slack(channel, thread_ts, query)
+
+    def _spawn_slack(self, channel: str, thread_ts: str, query: dict[str, list[str]]) -> None:
+        if not (setting("SLACK_CREATE_COMMAND") or load_create_command()):
+            self._json(
+                400,
+                {
+                    "error": "no create command configured",
+                    "hint": "set SLACK_CREATE_COMMAND",
+                },
+            )
+            return
+        slack_repo = setting("SLACK_REPO")
+        owner, _, repo = slack_repo.partition("/")
+        repo_root = find_repo_root(owner, repo) if owner and repo else None
+        if not repo_root:
+            self._json(404, {"error": "no local clone for SLACK_REPO", "repo": slack_repo})
+            return
+        permalink = query.get("permalink", [""])[0]
+        if not SLACK_PERMALINK_PATTERN.match(permalink):
+            permalink = ""
+        branch = slack_branch_name(query.get("slug", [""])[0], thread_ts)
+        prompt = build_slack_prompt(branch, channel, thread_ts, permalink)
+        try:
+            session = spawn_slack_session(repo_root, branch, prompt, slack_thread_key(channel, thread_ts))
+        except subprocess.CalledProcessError as exc:
+            LOG.error("create command failed: %s", (exc.stderr or "").strip())
+            self._json(502, {"error": "create command failed", "stderr": exc.stderr})
+            return
+        if not session:
+            self._json(500, {"error": "session not found after create", "branch": branch})
+            return
+        session = attach_session(session, branch)
+        self._json(200, {"found": True, "spawned": True, "branch": branch, "session": session})
 
     def log_message(self, fmt: str, *args) -> None:  # noqa: A003
         LOG.info("%s - %s", self.address_string(), fmt % args)

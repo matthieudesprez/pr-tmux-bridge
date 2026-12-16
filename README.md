@@ -62,6 +62,31 @@ so future versions land with one "Check for userscript updates" click.
    which fast-forwards the local branch to `origin/<branch>`, runs the configured
    create command, then attaches.
 
+## Slack threads
+
+On `app.slack.com`, the message menu (the `⋮` button or a right click) gets a
+`● tmux` entry under "Copy link". The dot is green when the thread already has
+a session. Clicking it jumps to that session, or spawns one first:
+
+- the session opens in the clone of `SLACK_REPO`, on a new branch named
+  `slack/<first words of the message>-<thread microseconds>`
+- `SLACK_CREATE_COMMAND` provisions it; `{prompt}` is replaced by
+  `SLACK_PROMPT`, which hands Claude the thread permalink, channel id and
+  `thread_ts` (`\n` in the config file is a newline)
+- the daemon tags the session with the tmux user option `@slack_thread`, so
+  later clicks find it again; the tag lives as long as the tmux server
+
+Example:
+
+```
+SLACK_REPO=lizy-lab/lizy-backend
+SLACK_CREATE_COMMAND=sarj create {branch} --no-attach --args {prompt}
+```
+
+The entry is built by cloning Slack's own "Copy link" item, so a Slack markup
+change can hide it; the thread id itself comes from the message's timestamp
+link.
+
 ## Provisioning command
 
 `CREATE_COMMAND` (in the config file) is what spawns the worktree + tmux
@@ -116,6 +141,9 @@ launchd plist editing. `install.sh` seeds it on first install.
 | `WORKSPACE` | `~/workspace` | search root(s) for clones (`os.pathsep`-separated) |
 | `WORKTREE_BASE` | `~/wt` | worktree location for `scripts/create-worktree.sh` |
 | `REPOS` | `{}` | JSON map `{"owner/repo": "/path/to/clone"}` for clones not found otherwise |
+| `SLACK_REPO` | (none) | `owner/repo` a Slack thread session opens in |
+| `SLACK_CREATE_COMMAND` | `CREATE_COMMAND` | provisions a Slack thread session; may use `{prompt}` |
+| `SLACK_PROMPT` | (built in) | first message for Claude; `{permalink}`, `{channel}`, `{thread_ts}`, `{name}` |
 
 ## Endpoints
 
@@ -126,6 +154,8 @@ launchd plist editing. `install.sh` seeds it on first install.
 | GET | `/status/<owner>/<repo>/<num>` | yes | `{found, branch, session?}` (read-only) |
 | GET | `/open-pr/<owner>/<repo>/<num>` | yes | `{found, branch, session?}` (+ attaches) |
 | GET | `/spawn/<owner>/<repo>/<branch>` | yes | `{spawned, branch, session, repo_root}` |
+| GET | `/slack/status/<channel>/<thread_ts>` | yes | `{found, session}` (read-only) |
+| GET | `/slack/open/<channel>/<thread_ts>?slug=&permalink=` | yes | `{found, session, spawned?, branch?}` (+ attaches) |
 
 ## Portability
 
