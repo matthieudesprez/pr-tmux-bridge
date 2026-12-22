@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PR → tmux bridge
 // @namespace    https://github.com/matthieudesprez/pr-tmux-bridge
-// @version      0.5.0
+// @version      0.6.0
 // @description  Jump from a GitHub PR or a Slack thread to its tmux session, or spawn a worktree session.
 // @match        https://github.com/*/*/pull/*
 // @match        https://app.slack.com/*
@@ -149,8 +149,6 @@
 		const button = document.createElement("button");
 		button.id = BUTTON_ID;
 		button.type = "button";
-		button.className = "btn btn-sm";
-		button.style.marginLeft = "8px";
 
 		const dot = document.createElement("span");
 		dot.className = "pr-tmux-dot";
@@ -168,30 +166,69 @@
 		return button;
 	}
 
+	// The sticky bar of the new PR page holds "Merge status" and "Submit review".
+	// Returns the child of that bar the button goes before, or null when the
+	// page has no such bar (logged out, classic layout).
+	function stickyBarAnchor() {
+		const buttons = [...document.querySelectorAll("button")];
+		const review = buttons.find((element) =>
+			/^(Submit review|Review changes)/.test(element.textContent.trim()),
+		);
+		if (!review) return null;
+		const merge = buttons.find((element) =>
+			/^Merge status/.test(element.textContent.trim()),
+		);
+		let anchor = merge || review.closest('[class*="ButtonGroup"]') || review;
+		const bar = merge ? commonAncestor(merge, review) : anchor.parentElement;
+		if (!bar) return null;
+		while (anchor.parentElement !== bar) anchor = anchor.parentElement;
+		return anchor;
+	}
+
+	function commonAncestor(first, second) {
+		for (let node = first.parentElement; node; node = node.parentElement) {
+			if (node.contains(second)) return node;
+		}
+		return null;
+	}
+
+	function placeInStickyBar(button, anchor) {
+		if (anchor.previousElementSibling !== button) anchor.before(button);
+		const gap = Number.parseFloat(getComputedStyle(anchor.parentElement).columnGap) || 0;
+		button.className = "btn";
+		button.style.cssText = gap > 0 ? "" : "margin-right: 8px;";
+		button.dataset.placement = "sticky";
+	}
+
+	function placeInHeader(button, target) {
+		if (button.parentElement !== target) target.appendChild(button);
+		button.className = "btn btn-sm";
+		button.style.cssText = "margin-left: 8px;";
+		button.dataset.placement = "header";
+	}
+
 	function inject() {
 		const pr = parsePr();
 		if (!pr) return;
 		const prKey = `${pr.owner}/${pr.repo}/${pr.number}`;
 
-		const existing = document.getElementById(BUTTON_ID);
-		if (existing) {
-			if (existing.dataset.prKey !== prKey) {
-				existing.dataset.prKey = prKey;
-				refreshStatus(existing, pr);
-			}
-			return;
+		let button = document.getElementById(BUTTON_ID);
+		if (button?.dataset.placement !== "sticky") {
+			const anchor = stickyBarAnchor();
+			const target =
+				document.querySelector(".gh-header-actions") ||
+				document.querySelector('[data-component="PH_Actions"]') ||
+				document.querySelector(".gh-header-title");
+			if (!anchor && (button || !target)) return;
+			button ??= buildButton();
+			if (anchor) placeInStickyBar(button, anchor);
+			else placeInHeader(button, target);
 		}
 
-		const target =
-			document.querySelector(".gh-header-actions") ||
-			document.querySelector('[data-component="PH_Actions"]') ||
-			document.querySelector(".gh-header-title");
-		if (!target) return;
-
-		const button = buildButton();
-		button.dataset.prKey = prKey;
-		target.appendChild(button);
-		refreshStatus(button, pr);
+		if (button.dataset.prKey !== prKey) {
+			button.dataset.prKey = prKey;
+			refreshStatus(button, pr);
+		}
 	}
 
 	function slackMain() {
@@ -407,7 +444,16 @@
 		}).observe(document.body, { childList: true, subtree: true });
 	}
 
-	const observer = new MutationObserver(() => inject());
+	// Finding the sticky bar scans every button, so batch the mutations of a
+	// re-render into one pass.
+	let injectTimer = null;
+	const observer = new MutationObserver(() => {
+		if (injectTimer) return;
+		injectTimer = setTimeout(() => {
+			injectTimer = null;
+			inject();
+		}, 150);
+	});
 	observer.observe(document.body, { childList: true, subtree: true });
 	inject();
 })();
