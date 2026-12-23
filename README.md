@@ -1,8 +1,8 @@
 # pr-tmux-bridge
 
 Jump from a GitHub PR (in the browser) to its tmux session. If no session
-exists for the PR's branch, optionally spawn a worktree + tmux session on the
-fly via a provisioning command you configure.
+exists for the PR's branch, the same click spawns a worktree + tmux session via
+a provisioning command you configure, and shows its progress in tmux meanwhile.
 
 ![The tmux button on a GitHub PR header, dot green because a session exists](docs/button.png)
 
@@ -51,16 +51,38 @@ so future versions land with one "Check for userscript updates" click.
 
 1. Userscript injects a button on `github.com/*/*/pull/*` pages and queries
    `/status` to color the dot.
-2. Click → `GET /open-pr/<owner>/<repo>/<num>`.
-3. Daemon resolves the PR's head branch via `gh pr view`.
+   While a spawn is running it polls, so the dot turns green once the session
+   is ready. A red dot means the last spawn failed, its tooltip says why.
+2. Click → `GET /open-pr/<owner>/<repo>/<num>`. That single request does
+   everything, there is no confirmation step.
+3. Daemon takes the PR's head branch from its cache. `/status` fills it on page
+   load through `gh pr view`; entries expire after an hour, and a miss asks `gh`.
 4. Daemon looks up a matching session by scanning `tmux list-sessions` and
-   checking each session's checkout via `git rev-parse`. This returns the exact
-   tmux session name (emoji prefix and all), no matter how the session was made.
-5. If found: `tmux switch-client -t <session>` + activate the terminal app.
+   reading the git `HEAD` of each session's checkout. This finds the session
+   whatever its name is and however it was made.
+5. If found: `tmux switch-client` to it + activate the terminal app.
    If no client is attached: open a new terminal window running `tmux attach`.
-6. If not found: userscript shows a confirm dialog. On yes, calls `/spawn/...`,
-   which fast-forwards the local branch to `origin/<branch>`, runs the configured
-   create command, then attaches.
+6. If not found: the same, with a placeholder session (next section). The
+   request ends there and the daemon provisions in the background: it
+   fast-forwards the local branch to `origin/<branch>`, then runs the configured
+   create command.
+
+### Placeholder session
+
+`opening <branch>` is a small tmux session that shows the current step and the
+live output of the create command.
+
+- When the real session is ready, every client still on the placeholder moves to
+  it and the placeholder goes away. A client you moved elsewhere in the meantime
+  stays where it is.
+- When something fails, the error stays in the placeholder until you close it
+  with `Ctrl-C`. Clicking the button again retries in the same place.
+- Clicking again while the branch is being provisioned goes back to the
+  placeholder.
+- Closing the placeholder does not stop the provisioning.
+- A create command that runs for more than 10 minutes is stopped.
+- A branch name that starts with `-` or contains `#(` or `#{` is refused, because
+  git, tmux or the create command could run it as a flag or a command.
 
 ## Slack threads
 
@@ -71,7 +93,7 @@ On `app.slack.com`, two places open a thread's session:
 - the message menu (the `⋮` button or a right click) gets a `● tmux` entry
   under "Copy link", with the same status dot
 
-Clicking either jumps to that session, or spawns one first:
+Clicking either jumps to that session, or spawns one behind a placeholder:
 
 - the session opens in the clone of `SLACK_REPO`, on a new branch named
   `slack/<first words of the message>-<thread microseconds>`
@@ -156,16 +178,30 @@ launchd plist editing. `install.sh` seeds it on first install.
 |---|---|---|---|
 | GET | `/health` | no | `{ok: true}` |
 | GET | `/userscript.js` | no | userscript with token injected |
-| GET | `/status/<owner>/<repo>/<num>` | yes | `{found, branch, session?}` (read-only) |
-| GET | `/open-pr/<owner>/<repo>/<num>` | yes | `{found, branch, session?}` (+ attaches) |
-| GET | `/spawn/<owner>/<repo>/<branch>` | yes | `{spawned, branch, session, repo_root}` |
-| GET | `/slack/status/<channel>/<thread_ts>` | yes | `{found, session}` (read-only) |
-| GET | `/slack/open/<channel>/<thread_ts>?slug=&permalink=` | yes | `{found, session, spawned?, branch?}` (+ attaches) |
+| GET | `/status/<owner>/<repo>/<num>` | yes | `{found, branch, session, spawning, error}` (read-only) |
+| GET | `/open-pr/<owner>/<repo>/<num>` | yes | `{found, branch, session?, spawning?}` (+ attaches or spawns) |
+| GET | `/spawn/<owner>/<repo>/<branch>` | yes | same as `/open-pr`, for a branch name |
+| GET | `/slack/status/<channel>/<thread_ts>` | yes | `{found, session, spawning, error}` (read-only) |
+| GET | `/slack/open/<channel>/<thread_ts>?slug=&permalink=` | yes | same as `/open-pr`, for a Slack thread |
+
+`/open-pr`, `/spawn` and `/slack/open` answer 200 when they jumped to an existing
+session, and 202 with `spawning: true` when the client is on a placeholder.
+Errors that happen while spawning show up in the placeholder and in the `error`
+field of the status endpoints.
+
+## Tests
+
+```bash
+python3 -m unittest discover tests
+```
+
+They run the daemon against a private tmux server and a throwaway git repo. To
+try a daemon by hand next to the installed one, set `PR_TMUX_BRIDGE_PORT`.
 
 ## Portability
 
 macOS-only today. The portable bits (userscript, daemon HTTP, gh/tmux/git
 shell-outs) are isolated; the OS-specific bits (`focus_terminal`,
-`attach_session` when no client, launchd plist) are confined to small
+`show_session` when no client, launchd plist) are confined to small
 functions and can be swapped for Linux (`wmctrl`/`gnome-terminal` + systemd
 user unit) or Windows (`wt.exe` + Task Scheduler) later.

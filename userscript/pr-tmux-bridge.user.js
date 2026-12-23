@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PR → tmux bridge
 // @namespace    https://github.com/matthieudesprez/pr-tmux-bridge
-// @version      0.6.1
+// @version      0.7.0
 // @description  Jump from a GitHub PR or a Slack thread to its tmux session, or spawn a worktree session.
 // @match        https://github.com/*/*/pull/*
 // @match        https://app.slack.com/*
@@ -20,6 +20,7 @@
 	// means this copy was installed by hand — reinstall from the daemon URL.
 	const TOKEN = "__TOKEN__";
 	const BUTTON_ID = "pr-tmux-bridge-btn";
+	const SPAWN_POLL_MS = 1500;
 	const DOT_COLORS = {
 		found: "#3fb950",
 		absent: "#6e7681",
@@ -95,17 +96,33 @@
 		if (dot) dot.style.color = DOT_COLORS[state] || DOT_COLORS.absent;
 	}
 
+	const prKeyOf = (pr) => `${pr.owner}/${pr.repo}/${pr.number}`;
+	let statusTimer = null;
+
 	async function refreshStatus(button, pr) {
+		const isCurrent = () => button.isConnected && button.dataset.prKey === prKeyOf(pr);
+		if (!isCurrent()) return;
+		clearTimeout(statusTimer);
 		setDot(button, "pending");
 		try {
-			const data = await callDaemon(
-				`/status/${pr.owner}/${pr.repo}/${pr.number}`,
-			);
-			setDot(button, data.found ? "found" : "absent");
-			button.title = data.found
-				? `tmux session exists for ${data.branch} — click to jump`
-				: `no session for ${data.branch} — click to spawn a worktree`;
+			const data = await callDaemon(`/status/${prKeyOf(pr)}`);
+			if (!isCurrent()) return;
+			if (data.spawning) {
+				button.title = `spawning a worktree for ${data.branch}, click to watch`;
+				clearTimeout(statusTimer);
+				statusTimer = setTimeout(() => refreshStatus(button, pr), SPAWN_POLL_MS);
+			} else if (data.found) {
+				setDot(button, "found");
+				button.title = `tmux session exists for ${data.branch}, click to jump`;
+			} else if (data.error) {
+				setDot(button, "error");
+				button.title = `spawning ${data.branch} failed: ${data.error}. Click to retry`;
+			} else {
+				setDot(button, "absent");
+				button.title = `no session for ${data.branch}, click to spawn a worktree`;
+			}
 		} catch (err) {
+			if (!isCurrent()) return;
 			setDot(button, "error");
 			button.title = `pr-tmux-bridge: ${err.message}`;
 		}
@@ -121,27 +138,13 @@
 		button.disabled = true;
 		label.textContent = "…";
 		try {
-			const data = await callDaemon(
-				`/open-pr/${pr.owner}/${pr.repo}/${pr.number}`,
-			);
-			if (!data.found) {
-				if (
-					confirm(
-						`No tmux session for branch "${data.branch}". Spawn a worktree?`,
-					)
-				) {
-					label.textContent = "spawning…";
-					await callDaemon(
-						`/spawn/${pr.owner}/${pr.repo}/${encodeURIComponent(data.branch)}`,
-					);
-				}
-			}
+			await callDaemon(`/open-pr/${prKeyOf(pr)}`);
 		} catch (err) {
 			alert(`pr-tmux-bridge: ${err.message}`);
 		} finally {
 			button.disabled = false;
 			label.textContent = original;
-			refreshStatus(button, pr);
+			refreshStatus(document.getElementById(BUTTON_ID) || button, pr);
 		}
 	}
 
@@ -210,7 +213,7 @@
 	function inject() {
 		const pr = parsePr();
 		if (!pr) return;
-		const prKey = `${pr.owner}/${pr.repo}/${pr.number}`;
+		const prKey = prKeyOf(pr);
 
 		let button = document.getElementById(BUTTON_ID);
 		if (button?.dataset.placement !== "sticky") {
@@ -343,11 +346,13 @@
 			item.addEventListener("mouseleave", () => {
 				item.style.background = "";
 			});
-			item.addEventListener("click", (event) => onSlackClick(event, info), true);
-			showStatus(info, (color, title) => {
-				dot.style.color = color;
-				item.title = title;
-			});
+			const refresh = () =>
+				showStatus(info, item, (color, title) => {
+					dot.style.color = color;
+					item.title = title;
+				});
+			item.addEventListener("click", (event) => onSlackClick(event, info, refresh), true);
+			refresh();
 			return row;
 		}
 
@@ -361,13 +366,23 @@
 			return promise;
 		}
 
-		function showStatus(info, apply) {
+		function showStatus(info, element, apply) {
 			threadStatus(info)
-				.then((data) =>
-					data.found
-						? apply(DOT_COLORS.found, `tmux: jump to ${data.session}`)
-						: apply(DOT_COLORS.absent, "tmux: no session for this thread, click to spawn one"),
-				)
+				.then((data) => {
+					if (data.spawning) {
+						statusCache.delete(`${info.channel}/${info.threadTs}`);
+						apply(DOT_COLORS.pending, "tmux: spawning a session, click to watch");
+						setTimeout(() => {
+							if (element.isConnected) showStatus(info, element, apply);
+						}, SPAWN_POLL_MS);
+					} else if (data.found) {
+						apply(DOT_COLORS.found, `tmux: jump to ${data.session}`);
+					} else if (data.error) {
+						apply(DOT_COLORS.error, `tmux: spawning failed: ${data.error}. Click to retry`);
+					} else {
+						apply(DOT_COLORS.absent, "tmux: no session for this thread, click to spawn one");
+					}
+				})
 				.catch((err) => apply(DOT_COLORS.error, `pr-tmux-bridge: ${err.message}`));
 		}
 
@@ -385,11 +400,13 @@
 				'<svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" ' +
 				'stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
 				'<rect x="2.5" y="3.5" width="15" height="13" rx="2"/><path d="M6 8l2.5 2L6 12M10.5 12.5h3.5"/></svg>';
-			button.addEventListener("click", (event) => onSlackClick(event, info), true);
-			showStatus(info, (color, title) => {
-				button.style.color = color === DOT_COLORS.absent ? "" : color;
-				button.title = title;
-			});
+			const refresh = () =>
+				showStatus(info, button, (color, title) => {
+					button.style.color = color === DOT_COLORS.absent ? "" : color;
+					button.title = title;
+				});
+			button.addEventListener("click", (event) => onSlackClick(event, info, refresh), true);
+			refresh();
 			return button;
 		}
 
@@ -414,17 +431,18 @@
 			target.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", keyCode: 27, bubbles: true }));
 		}
 
-		async function onSlackClick(event, info) {
+		async function onSlackClick(event, info, refresh) {
 			event.preventDefault();
 			event.stopPropagation();
 			if (menuIsOpen()) closeMenu();
-			statusCache.delete(`${info.channel}/${info.threadTs}`);
 			const query = new URLSearchParams({ slug: info.slug, permalink: info.permalink });
 			try {
 				await callDaemon(`/slack/open/${info.channel}/${info.threadTs}?${query}`);
 			} catch (err) {
 				alert(`pr-tmux-bridge: ${err.message}`);
 			}
+			statusCache.delete(`${info.channel}/${info.threadTs}`);
+			refresh();
 		}
 
 		function injectIntoMenus() {

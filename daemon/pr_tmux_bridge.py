@@ -4,13 +4,15 @@
 Endpoints (GET, JSON responses):
     /health                                  -> {"ok": true} (unauthenticated)
     /userscript.js                           -> the userscript, token injected (unauthenticated)
-    /status/<owner>/<repo>/<number>          -> {found, branch} read-only, no side effects
-    /open-pr/<owner>/<repo>/<number>         -> resolve PR branch, attach to tmux if found
-    /spawn/<owner>/<repo>/<branch>           -> create worktree + tmux session, then attach
-    /slack/status/<channel>/<thread_ts>      -> {found, session} for a Slack thread, read-only
-    /slack/open/<channel>/<thread_ts>        -> attach to the thread's session, or spawn one first
+    /status/<owner>/<repo>/<number>          -> {found, branch, session, spawning, error} read-only
+    /open-pr/<owner>/<repo>/<number>         -> attach to the PR's session, or spawn one
+    /spawn/<owner>/<repo>/<branch>           -> the same for a branch name
+    /slack/status/<channel>/<thread_ts>      -> {found, session, spawning, error} read-only
+    /slack/open/<channel>/<thread_ts>        -> attach to the thread's session, or spawn one
                                                 (query: slug, permalink)
 
+Spawning answers right away: the tmux client is moved to a placeholder session that shows the
+progress, a background thread provisions the real session, then hands the client over to it.
 
 All endpoints except /health and /userscript.js require the X-PR-Tmux-Token header.
 
@@ -33,11 +35,16 @@ import secrets
 import shlex
 import subprocess
 import sys
+import tempfile
+import threading
 import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import NamedTuple
 from urllib.parse import parse_qs, unquote, urlparse
 
-PORT = 47811
+PORT = int(os.environ.get("PR_TMUX_BRIDGE_PORT", "47811"))
 CONFIG_DIR = os.path.expanduser("~/.config/pr-tmux-bridge")
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config")
 TOKEN_PATH = os.path.join(CONFIG_DIR, "token")
@@ -61,6 +68,13 @@ SETTING_DEFAULTS = {
     ),
 }
 SLACK_THREAD_OPTION = "@slack_thread"
+PLACEHOLDER_OPTION = "@pr_tmux_placeholder"
+COMMAND_TIMEOUT_S = 600
+WINDOW_ATTACH_TIMEOUT_S = 10
+BRANCH_CACHE_TTL_S = 3600
+# A leading dash would be read as a flag by git and the create command. tmux expands #(...) in
+# a session name by running it in a shell, and create commands name sessions after the branch.
+UNSAFE_BRANCH_PATTERN = re.compile(r"^-|#[({]")
 SLACK_CHANNEL_PATTERN = re.compile(r"^[A-Z0-9]{6,20}$")
 SLACK_TS_PATTERN = re.compile(r"^\d{10}\.\d{6}$")
 SLACK_PERMALINK_PATTERN = re.compile(
@@ -69,13 +83,73 @@ SLACK_PERMALINK_PATTERN = re.compile(
 LOG = logging.getLogger("pr-tmux-bridge")
 
 
-class BranchNotFound(Exception):
+class ProvisionError(Exception):
+    """A spawn failed for a reason worth showing to the user as is."""
+
+    def __init__(self, message: str, detail: str = "") -> None:
+        super().__init__(message)
+        self.detail = detail
+
+
+class BranchNotFound(ProvisionError):
     """The branch exists neither on origin nor locally, so no worktree can be built for it."""
 
     def __init__(self, branch: str, detail: str = "") -> None:
-        super().__init__(f"branch not found: {branch}")
-        self.branch = branch
-        self.detail = detail
+        hint = "The remote branch was likely deleted after merge and no local copy remains."
+        super().__init__(f"branch {branch} not found on origin or locally", f"{detail}\n{hint}".strip())
+
+
+class Session(NamedTuple):
+    """A tmux session. The id is stable, while the name changes under us (status emojis)."""
+
+    id: str
+    name: str
+    path: str
+    placeholder_key: str
+    slack_thread: str
+
+
+def create_log_file() -> str:
+    descriptor, path = tempfile.mkstemp(prefix="pr-tmux-bridge-", suffix=".log")
+    os.close(descriptor)
+    return path
+
+
+@dataclass
+class Job:
+    """One provisioning run, shown live in a placeholder session that tails `log_path`."""
+
+    key: str
+    branch: str
+    log_path: str = field(default_factory=create_log_file)
+    placeholder_id: str | None = None
+    window_opened: bool = False
+    running: bool = True
+    error: str | None = None
+
+    def report(self, text: str) -> None:
+        printable = "".join(char for char in text if char.isprintable() or char in "\n\t")
+        with open(self.log_path, "a", encoding="utf-8") as log:
+            log.write(f"{printable}\n")
+
+    def run(self, argv: list[str], cwd: str) -> None:
+        """Run the create command with its output going straight to the placeholder."""
+        with open(self.log_path, "ab") as log:
+            subprocess.run(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                check=True,
+                cwd=cwd,
+                env=create_command_env(),
+                timeout=COMMAND_TIMEOUT_S,
+            )
+
+
+JOBS: dict[str, Job] = {}
+JOBS_LOCK = threading.Lock()
+BRANCH_CACHE: dict[tuple[str, str, int], tuple[str, float]] = {}
 
 
 def _read_config_file() -> dict[str, str]:
@@ -154,50 +228,89 @@ def create_command_env() -> dict[str, str]:
     return env
 
 
-def _run(
-    cmd: list[str], check: bool = True, cwd: str | None = None, env: dict[str, str] | None = None
-) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(cmd, capture_output=True, text=True, check=check, cwd=cwd, env=env)
+def _run(cmd: list[str], check: bool = True) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(cmd, capture_output=True, text=True, check=check, timeout=COMMAND_TIMEOUT_S)
+
+
+def _tmux(*args: str, check: bool = False) -> subprocess.CompletedProcess[str]:
+    """Run tmux. -u keeps emojis and tabs intact in its output when launchd sets no locale."""
+    return _run(["tmux", "-u", *args], check=check)
 
 
 def resolve_pr_branch(owner: str, repo: str, number: int) -> str:
-    """Return the head branch name of a PR via gh."""
+    """Return the head branch name of a PR via gh, and remember it."""
     result = _run(["gh", "pr", "view", str(number), "-R", f"{owner}/{repo}", "--json", "headRefName"])
-    return json.loads(result.stdout)["headRefName"]
+    branch = json.loads(result.stdout)["headRefName"]
+    BRANCH_CACHE[(owner, repo, number)] = (branch, time.time())
+    return branch
 
 
-def _list_tmux_sessions() -> list[tuple[str, str]]:
-    """Return [(session_name, session_path), ...] from tmux, or [] if no server."""
-    result = _run(["tmux", "list-sessions", "-F", "#{session_name}\t#{session_path}"], check=False)
-    if result.returncode != 0:
-        return []
-    pairs = []
+def cached_pr_branch(owner: str, repo: str, number: int) -> str | None:
+    """The remembered head branch of a PR, or None when unknown or expired."""
+    branch, resolved_at = BRANCH_CACHE.get((owner, repo, number), (None, 0.0))
+    return branch if time.time() - resolved_at < BRANCH_CACHE_TTL_S else None
+
+
+def forget_branch(branch: str) -> None:
+    """Drop a branch from the cache, so that the next click asks gh for the current name."""
+    for pr, (cached_branch, _) in list(BRANCH_CACHE.items()):
+        if cached_branch == branch:
+            BRANCH_CACHE.pop(pr, None)
+
+
+def _list_tmux_sessions() -> list[Session]:
+    """Return every tmux session, or [] if no server."""
+    tags = f"#{{{PLACEHOLDER_OPTION}}}\t#{{{SLACK_THREAD_OPTION}}}"
+    result = _tmux("list-sessions", "-F", f"#{{session_id}}\t{tags}\t#{{session_name}}\t#{{session_path}}")
+    sessions = []
     for line in result.stdout.splitlines():
-        name, _, path = line.partition("\t")
-        if name:
-            pairs.append((name, path))
-    return pairs
+        session_id, placeholder_key, slack_thread, name, path = line.split("\t", 4)
+        sessions.append(Session(session_id, name, path, placeholder_key, slack_thread))
+    return sessions
 
 
-def find_session_for_branch(branch: str) -> str | None:
+def checked_out_branch(path: str) -> str | None:
+    """Branch checked out at `path` (or the closest parent checkout), or None.
+
+    Reads HEAD directly: one git subprocess per session made the lookup slow.
+    """
+    directory = os.path.realpath(path)
+    while not os.path.exists(os.path.join(directory, ".git")):
+        parent = os.path.dirname(directory)
+        if parent == directory:
+            return None
+        directory = parent
+    git_dir = os.path.join(directory, ".git")
+    try:
+        if os.path.isfile(git_dir):
+            with open(git_dir, encoding="utf-8") as handle:
+                git_dir = os.path.join(directory, handle.read().strip().removeprefix("gitdir: "))
+        with open(os.path.join(git_dir, "HEAD"), encoding="utf-8") as handle:
+            head = handle.read().strip()
+    except OSError:
+        return None
+    prefix = "ref: refs/heads/"
+    return head.removeprefix(prefix) if head.startswith(prefix) else None
+
+
+def find_session_for_branch(branch: str) -> Session | None:
     """Return the tmux session whose cwd is a git checkout on `branch`, or None.
 
-    Scanning real tmux sessions (rather than asking a worktree manager) means the
-    returned name is exactly what tmux knows it as, including any emoji prefix, so it
-    can be handed straight to `tmux switch-client -t`.
+    Scanning real tmux sessions (rather than asking a worktree manager) finds the session
+    whatever its name is and however it was made.
     """
-    for name, path in _list_tmux_sessions():
-        if not path:
-            continue
-        head = _run(["git", "-C", path, "rev-parse", "--abbrev-ref", "HEAD"], check=False)
-        if head.returncode == 0 and head.stdout.strip() == branch:
-            return name
+    for session in _list_tmux_sessions():
+        if session.path and not session.placeholder_key and checked_out_branch(session.path) == branch:
+            return session
     return None
 
 
 def has_attached_client() -> bool:
-    result = _run(["tmux", "list-clients", "-F", "#{client_name}"], check=False)
-    return result.returncode == 0 and bool(result.stdout.strip())
+    return bool(_tmux("list-clients", "-F", "#{client_name}").stdout.strip())
+
+
+def was_ever_attached(session_id: str) -> bool:
+    return bool(_tmux("display-message", "-p", "-t", session_id, "#{session_last_attached}").stdout.strip())
 
 
 def focus_terminal() -> None:
@@ -207,41 +320,19 @@ def focus_terminal() -> None:
     )
 
 
-def session_exists(session: str) -> bool:
-    """True if tmux knows a session by exactly this name (`=` disables prefix matching)."""
-    return _run(["tmux", "has-session", "-t", f"={session}"], check=False).returncode == 0
+def show_session(session_id: str) -> bool:
+    """Switch the attached tmux client to a session, or open a terminal window if there is none.
 
-
-def attach_session(session: str, branch: str | None = None) -> str:
-    """Switch the attached tmux client to `session`, or spawn a new terminal window if none.
-
-    Returns the session name actually targeted. A provisioner may rename the session just
-    after creating it (e.g. prefixing a status dot), so a name captured moments earlier can
-    already be stale; when `branch` is given we re-resolve rather than silently failing to
-    switch. Names are passed with a `=` prefix so tmux matches them exactly instead of
-    falling back to prefix/glob matching onto some other session.
+    Returns True when a client was switched, so the caller still has to focus the terminal.
     """
-    if branch and not session_exists(session):
-        refreshed = find_session_for_branch(branch)
-        if refreshed:
-            LOG.info("session %r was renamed to %r; attaching to the current name", session, refreshed)
-            session = refreshed
     if has_attached_client():
-        _run(["tmux", "switch-client", "-t", f"={session}"], check=False)
-        focus_terminal()
-        return session
-    # No attached client: open a new terminal window running `tmux attach`.
+        _tmux("switch-client", "-t", session_id)
+        return True
     subprocess.run(
-        ["open", "-na", setting("TERMINAL_APP"), "--args", "-e", f"tmux attach -t {shlex.quote(session)}"],
+        ["open", "-na", setting("TERMINAL_APP"), "--args", "-e", f"tmux attach -t {shlex.quote(session_id)}"],
         check=False,
     )
-    return session
-
-
-def read_pr_status(owner: str, repo: str, number: int) -> tuple[str, str | None]:
-    """Read-only: return (branch, session_or_none) for a PR. No side effects."""
-    branch = resolve_pr_branch(owner, repo, number)
-    return branch, find_session_for_branch(branch)
+    return False
 
 
 def _is_git_repo(path: str) -> bool:
@@ -309,8 +400,8 @@ def _ref_exists(repo_root: str, ref: str) -> bool:
     )
 
 
-def ensure_local_branch_tracks_remote(repo_root: str, branch: str) -> None:
-    """Make sure `repo_root` has a local branch named `branch`, synced to origin when possible.
+def ensure_local_branch_tracks_remote(job: Job, repo_root: str) -> None:
+    """Make sure `repo_root` has a local branch for the job, synced to origin when possible.
 
     Runs before the create command so that a `git worktree add <branch>` checks out the
     PR's actual commits. Without an existing local branch, a provisioner may instead create
@@ -330,14 +421,12 @@ def ensure_local_branch_tracks_remote(repo_root: str, branch: str) -> None:
 
     Raises BranchNotFound when neither the remote nor any local ref can supply the branch.
     """
+    branch = job.branch
+    job.report(f"Fetching {branch} from origin")
     fetch = _run(["git", "-C", repo_root, "fetch", "origin", branch], check=False)
     remote_available = fetch.returncode == 0
     if not remote_available:
-        LOG.info(
-            "could not fetch origin/%s (%s); falling back to local refs",
-            branch,
-            (fetch.stderr or "").strip(),
-        )
+        job.report(f"{(fetch.stderr or '').strip()}\nCould not fetch it, falling back to the local copy")
     local_exists = _ref_exists(repo_root, f"refs/heads/{branch}")
     if not local_exists:
         if not _ref_exists(repo_root, f"refs/remotes/origin/{branch}"):
@@ -390,19 +479,18 @@ def build_create_argv(command: str, branch: str, repo_root: str, prompt: str = "
     ]
 
 
-def start_session_in_worktree(worktree_path: str, branch: str) -> str | None:
-    """Start a detached tmux session in an existing worktree, returning its name.
+def start_session_in_worktree(worktree_path: str, branch: str) -> Session | None:
+    """Start a detached tmux session in an existing worktree and return it.
 
     Used when a worktree already exists but its tmux session is gone. The session name is
     derived from the branch; the daemon finds sessions by checkout path (not name), so this
     name need not match whatever convention the provisioner uses.
     """
-    name = branch.replace("/", "-")
-    _run(["tmux", "new-session", "-d", "-s", name, "-c", worktree_path], check=False)
+    _tmux("new-session", "-d", "-s", branch.replace("/", "-"), "-c", worktree_path)
     return find_session_for_branch(branch)
 
 
-def _poll_for_session(branch: str, timeout_s: float) -> str | None:
+def _poll_for_session(branch: str, timeout_s: float = 8.0) -> Session | None:
     """Poll until a tmux session for `branch` appears, or the timeout elapses.
 
     A provisioner may register the tmux session asynchronously after creating the worktree,
@@ -413,66 +501,65 @@ def _poll_for_session(branch: str, timeout_s: float) -> str | None:
         session = find_session_for_branch(branch)
         if session:
             return session
-        time.sleep(0.3)
+        time.sleep(0.1)
     return None
 
 
-def create_session(command: str, repo_root: str, branch: str, timeout_s: float = 8.0) -> str | None:
-    """Provision a worktree + tmux session for `branch`, returning the tmux session name.
+def create_session(job: Job, command: str, repo_root: str) -> Session | None:
+    """Provision a worktree + tmux session for the job's branch and return the session.
 
     Runs `command` with cwd=repo_root, then polls until the session shows up.
 
-    When a worktree for `branch` already exists but its tmux session is gone, the command is
+    When a worktree for the branch already exists but its tmux session is gone, the command is
     still run so an idempotent provisioner (e.g. `sarj create ... --reuse-existing`) rebuilds
     the configured session layout instead of a bare one. If the provisioner is not idempotent
     and errors on the existing worktree, the daemon falls back to starting a bare session in
     that worktree so the spawn still succeeds.
     """
-    ensure_local_branch_tracks_remote(repo_root, branch)
+    branch = job.branch
+    ensure_local_branch_tracks_remote(job, repo_root)
     existing_worktree = _worktree_path_for_branch(repo_root, branch)
-    if existing_worktree:
-        session = find_session_for_branch(branch)
-        if session:
-            return session
-        try:
-            _run(build_create_argv(command, branch, repo_root), cwd=repo_root, env=create_command_env())
-        except subprocess.CalledProcessError as exc:
-            LOG.info(
-                "create command did not handle existing worktree (%s); starting a bare session",
-                (exc.stderr or "").strip(),
-            )
-            return start_session_in_worktree(existing_worktree, branch)
-        return _poll_for_session(branch, timeout_s) or start_session_in_worktree(existing_worktree, branch)
-    _run(build_create_argv(command, branch, repo_root), cwd=repo_root, env=create_command_env())
-    return _poll_for_session(branch, timeout_s)
+    job.report("Running the create command")
+    try:
+        job.run(build_create_argv(command, branch, repo_root), cwd=repo_root)
+    except subprocess.CalledProcessError:
+        if not existing_worktree:
+            raise
+        job.report("The create command failed on the existing worktree, starting a plain session in it")
+        return start_session_in_worktree(existing_worktree, branch)
+    session = _poll_for_session(branch)
+    if not session and existing_worktree:
+        session = start_session_in_worktree(existing_worktree, branch)
+    return session
+
+
+def provision_branch(job: Job, owner: str, repo: str) -> Session | None:
+    """Build the session of a GitHub branch."""
+    if UNSAFE_BRANCH_PATTERN.search(job.branch):
+        raise ProvisionError("refusing this branch name", "It could be run as a flag or a command.")
+    command = load_create_command()
+    if not command:
+        raise ProvisionError("no create command configured", f"Set CREATE_COMMAND in {CONFIG_PATH}")
+    repo_root = find_repo_root(owner, repo)
+    if not repo_root:
+        raise ProvisionError(
+            f"no local clone of {owner}/{repo} found",
+            f"Searched {', '.join(search_roots())}\nSet WORKSPACE or REPOS in {CONFIG_PATH}",
+        )
+    return create_session(job, command, repo_root)
 
 
 def slack_thread_key(channel: str, thread_ts: str) -> str:
     return f"{channel}/{thread_ts}"
 
 
-def find_session_for_slack_thread(thread_key: str) -> str | None:
+def find_session_for_slack_thread(thread_key: str) -> Session | None:
     """Return the tmux session tagged with this Slack thread, or None.
 
     The tag is a tmux user option set on the session at spawn time. It survives the renames a
     provisioner applies (status emoji prefixes) and dies with the tmux server.
     """
-    result = _run(
-        [
-            "tmux",
-            "list-sessions",
-            "-F",
-            f"#{{session_name}}\t#{{{SLACK_THREAD_OPTION}}}",
-        ],
-        check=False,
-    )
-    if result.returncode != 0:
-        return None
-    for line in result.stdout.splitlines():
-        name, _, tag = line.partition("\t")
-        if name and tag == thread_key:
-            return name
-    return None
+    return next((session for session in _list_tmux_sessions() if session.slack_thread == thread_key), None)
 
 
 def slack_branch_name(slug: str, thread_ts: str) -> str:
@@ -491,30 +578,156 @@ def build_slack_prompt(branch: str, channel: str, thread_ts: str, permalink: str
     )
 
 
-def spawn_slack_session(repo_root: str, branch: str, prompt: str, thread_key: str) -> str | None:
-    """Provision a session for a Slack thread on a new branch, then tag it with the thread."""
-    command = setting("SLACK_CREATE_COMMAND") or load_create_command() or ""
-    session = find_session_for_branch(branch)
+def provision_slack_thread(job: Job, channel: str, thread_ts: str, permalink: str) -> Session | None:
+    """Build the session of a Slack thread on a new branch, then tag it with the thread."""
+    command = setting("SLACK_CREATE_COMMAND") or load_create_command()
+    if not command:
+        raise ProvisionError("no create command configured", f"Set SLACK_CREATE_COMMAND in {CONFIG_PATH}")
+    slack_repo = setting("SLACK_REPO")
+    owner, _, repo = slack_repo.partition("/")
+    repo_root = find_repo_root(owner, repo) if owner and repo else None
+    if not repo_root:
+        raise ProvisionError(f"no local clone for SLACK_REPO ({slack_repo or 'not set'})")
+    session = find_session_for_branch(job.branch)
     if not session:
-        _run(
-            build_create_argv(command, branch, repo_root, prompt),
-            cwd=repo_root,
-            env=create_command_env(),
-        )
-        session = _poll_for_session(branch, timeout_s=8.0)
+        prompt = build_slack_prompt(job.branch, channel, thread_ts, permalink)
+        job.report("Running the create command")
+        job.run(build_create_argv(command, job.branch, repo_root, prompt), cwd=repo_root)
+        session = _poll_for_session(job.branch)
     if session:
-        _run(
-            [
-                "tmux",
-                "set-option",
-                "-t",
-                f"={session}",
-                SLACK_THREAD_OPTION,
-                thread_key,
-            ],
-            check=False,
-        )
+        _tmux("set-option", "-t", session.id, SLACK_THREAD_OPTION, job.key)
     return session
+
+
+def placeholder_name(branch: str) -> str:
+    return "opening " + re.sub(r"[^\w-]", "-", branch)
+
+
+def ensure_placeholder(job: Job) -> None:
+    """Make sure a placeholder session shows the job's log.
+
+    A placeholder left by a failed attempt, or by a daemon that has since restarted, is reused.
+    It starts in $HOME, outside the worktrees that session lookups and status scripts look at.
+    """
+    existing = next((session for session in _list_tmux_sessions() if session.placeholder_key == job.key), None)
+    if existing and existing.id == job.placeholder_id:
+        return
+    show_log = ["/usr/bin/tail", "-n", "+1", "-f", job.log_path]
+    if existing:
+        _tmux("respawn-pane", "-k", "-t", existing.id, *show_log, check=True)
+        job.placeholder_id = existing.id
+        return
+    created = _tmux(
+        *("new-session", "-d", "-P", "-F", "#{session_id}"),
+        *("-s", placeholder_name(job.branch), "-c", os.path.expanduser("~")),
+        *show_log,
+        check=True,
+    )
+    job.placeholder_id = created.stdout.strip()
+    _tmux("set-option", "-t", job.placeholder_id, PLACEHOLDER_OPTION, job.key)
+    _tmux("set-option", "-t", job.placeholder_id, "detach-on-destroy", "off")
+
+
+def show_placeholder(job: Job) -> bool:
+    """Bring the user to the placeholder. Returns True when the terminal still needs focus."""
+    ensure_placeholder(job)
+    if job.window_opened and not has_attached_client() and not was_ever_attached(job.placeholder_id):
+        return False
+    switched = show_session(job.placeholder_id)
+    job.window_opened = job.window_opened or not switched
+    return switched
+
+
+def hand_over(job: Job, session: Session) -> None:
+    """Move the clients still on the placeholder to the real session, then drop the placeholder."""
+    deadline = time.monotonic() + WINDOW_ATTACH_TIMEOUT_S
+    while job.window_opened and not was_ever_attached(job.placeholder_id) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    with JOBS_LOCK:
+        clients = _tmux("list-clients", "-t", job.placeholder_id, "-F", "#{client_name}")
+        for client in clients.stdout.splitlines():
+            _tmux("switch-client", "-c", client, "-t", session.id)
+        _tmux("kill-session", "-t", job.placeholder_id)
+        job.running = False
+        JOBS.pop(job.key, None)
+    os.unlink(job.log_path)
+
+
+def run_job(job: Job, provision: Callable[[Job], Session | None]) -> None:
+    """Provision the real session and hand over to it, or leave the error in the placeholder."""
+    detail = ""
+    try:
+        session = provision(job)
+        if session:
+            hand_over(job, session)
+            LOG.info("%s is ready in session %s", job.branch, session.name)
+            return
+        error = "session not found after the create command"
+    except ProvisionError as exc:
+        error, detail = str(exc), exc.detail
+        if isinstance(exc, BranchNotFound):
+            forget_branch(job.branch)
+    except subprocess.CalledProcessError as exc:
+        error, detail = f"{os.path.basename(exc.cmd[0])} exited with status {exc.returncode}", exc.stderr or ""
+    except subprocess.TimeoutExpired as exc:
+        error = f"{os.path.basename(exc.cmd[0])} timed out after {COMMAND_TIMEOUT_S} s"
+    except OSError as exc:
+        error = str(exc)
+    except Exception as exc:  # noqa: BLE001
+        LOG.exception("unexpected error")
+        error = f"{type(exc).__name__}: {exc}"
+    LOG.error("cannot open %s: %s", job.branch, error)
+    message = f"{error}\n{detail}".strip()
+    job.report(f"\nFailed: {message}\n\nPress Ctrl-C to close, or click the tmux button to retry.")
+    job.error = error
+    job.running = False
+
+
+def open_or_spawn(
+    key: str,
+    branch: str,
+    find_session: Callable[[], Session | None],
+    provision: Callable[[Job], Session | None],
+) -> dict:
+    """Bring the user to the session, or to a placeholder while the session is provisioned."""
+    new_job = None
+    with JOBS_LOCK:
+        job = JOBS.get(key)
+        session = None
+        if not job or not job.running:
+            session = find_session()
+            if session:
+                JOBS.pop(key, None)
+            else:
+                job = new_job = Job(key, branch)
+        if session:
+            needs_focus = show_session(session.id)
+        else:
+            needs_focus = show_placeholder(job)
+            JOBS[key] = job
+    try:
+        if needs_focus:
+            focus_terminal()
+    finally:
+        if new_job:
+            threading.Thread(target=run_job, args=(new_job, provision), daemon=True).start()
+    if session:
+        return {"found": True, "branch": branch, "session": session.name}
+    return {"found": False, "spawning": True, "branch": branch}
+
+
+def session_status(key: str, find_session: Callable[[], Session | None]) -> dict:
+    """Read-only state of a branch or Slack thread. A session counts once it is handed over."""
+    job = JOBS.get(key)
+    if job and job.running:
+        return {"found": False, "session": None, "spawning": True, "error": None}
+    session = find_session()
+    return {
+        "found": bool(session),
+        "session": session.name if session else None,
+        "spawning": False,
+        "error": job.error if job and not session else None,
+    }
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -603,120 +816,63 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _status(self, owner: str, repo: str, number: int) -> None:
-        try:
-            branch, session = read_pr_status(owner, repo, number)
-        except subprocess.CalledProcessError as exc:
-            self._json(502, {"error": "gh pr view failed", "stderr": exc.stderr})
-            return
-        self._json(200, {"found": bool(session), "branch": branch, "session": session})
+        branch = cached_pr_branch(owner, repo, number)
+        job = JOBS.get(branch) if branch else None
+        if not job or not job.running:
+            try:
+                branch = resolve_pr_branch(owner, repo, number)
+            except subprocess.CalledProcessError as exc:
+                self._json(502, {"error": "gh pr view failed", "stderr": exc.stderr})
+                return
+        self._json(200, {"branch": branch, **session_status(branch, lambda: find_session_for_branch(branch))})
 
     def _open_pr(self, owner: str, repo: str, number: int) -> None:
         try:
-            branch, session = read_pr_status(owner, repo, number)
+            branch = cached_pr_branch(owner, repo, number) or resolve_pr_branch(owner, repo, number)
         except subprocess.CalledProcessError as exc:
             self._json(502, {"error": "gh pr view failed", "stderr": exc.stderr})
             return
-        if session:
-            session = attach_session(session, branch)
-            self._json(200, {"found": True, "branch": branch, "session": session})
-        else:
-            self._json(200, {"found": False, "branch": branch})
+        self._spawn(owner, repo, branch)
 
     def _spawn(self, owner: str, repo: str, branch: str) -> None:
-        command = load_create_command()
-        if not command:
-            self._json(
-                400,
-                {
-                    "error": "no create command configured",
-                    "hint": (
-                        "set PR_TMUX_BRIDGE_CREATE_COMMAND or write the command to "
-                        "~/.config/pr-tmux-bridge/create-command"
-                    ),
-                },
-            )
-            return
-        repo_root = find_repo_root(owner, repo)
-        if not repo_root:
-            self._json(
-                404,
-                {
-                    "error": "no local clone found",
-                    "repo": f"{owner}/{repo}",
-                    "searched": search_roots(),
-                    "hint": 'set PR_TMUX_BRIDGE_REPOS env var, e.g. {"owner/repo": "/path/to/clone"}',
-                },
-            )
-            return
-        try:
-            session = create_session(command, repo_root, branch)
-        except BranchNotFound as exc:
-            LOG.error("cannot spawn %s: %s", exc.branch, exc.detail or "no remote or local ref")
-            self._json(
-                404,
-                {
-                    "error": "branch not found on origin or locally",
-                    "branch": exc.branch,
-                    "detail": exc.detail,
-                    "hint": "the remote branch was likely deleted after merge and no local copy remains",
-                },
-            )
-            return
-        except subprocess.CalledProcessError as exc:
-            LOG.error("create command failed: %s", (exc.stderr or "").strip())
-            self._json(502, {"error": "create command failed", "stderr": exc.stderr})
-            return
-        if not session:
-            self._json(500, {"error": "session not found after create", "branch": branch})
-            return
-        session = attach_session(session, branch)
-        self._json(200, {"spawned": True, "branch": branch, "session": session, "repo_root": repo_root})
+        self._open(
+            branch,
+            branch,
+            lambda: find_session_for_branch(branch),
+            lambda job: provision_branch(job, owner, repo),
+        )
 
     def _slack(self, action: str, channel: str, thread_ts: str, query: dict[str, list[str]]) -> None:
         if not SLACK_CHANNEL_PATTERN.match(channel) or not SLACK_TS_PATTERN.match(thread_ts):
             self._json(400, {"error": "invalid channel or thread_ts"})
             return
         thread_key = slack_thread_key(channel, thread_ts)
-        session = find_session_for_slack_thread(thread_key)
-        if action == "status" or session:
-            if session and action == "open":
-                session = attach_session(session)
-            self._json(200, {"found": bool(session), "session": session})
-            return
-        self._spawn_slack(channel, thread_ts, query)
-
-    def _spawn_slack(self, channel: str, thread_ts: str, query: dict[str, list[str]]) -> None:
-        if not (setting("SLACK_CREATE_COMMAND") or load_create_command()):
-            self._json(
-                400,
-                {
-                    "error": "no create command configured",
-                    "hint": "set SLACK_CREATE_COMMAND",
-                },
-            )
-            return
-        slack_repo = setting("SLACK_REPO")
-        owner, _, repo = slack_repo.partition("/")
-        repo_root = find_repo_root(owner, repo) if owner and repo else None
-        if not repo_root:
-            self._json(404, {"error": "no local clone for SLACK_REPO", "repo": slack_repo})
+        if action == "status":
+            self._json(200, session_status(thread_key, lambda: find_session_for_slack_thread(thread_key)))
             return
         permalink = query.get("permalink", [""])[0]
         if not SLACK_PERMALINK_PATTERN.match(permalink):
             permalink = ""
-        branch = slack_branch_name(query.get("slug", [""])[0], thread_ts)
-        prompt = build_slack_prompt(branch, channel, thread_ts, permalink)
+        self._open(
+            thread_key,
+            slack_branch_name(query.get("slug", [""])[0], thread_ts),
+            lambda: find_session_for_slack_thread(thread_key),
+            lambda job: provision_slack_thread(job, channel, thread_ts, permalink),
+        )
+
+    def _open(
+        self,
+        key: str,
+        branch: str,
+        find_session: Callable[[], Session | None],
+        provision: Callable[[Job], Session | None],
+    ) -> None:
         try:
-            session = spawn_slack_session(repo_root, branch, prompt, slack_thread_key(channel, thread_ts))
+            result = open_or_spawn(key, branch, find_session, provision)
         except subprocess.CalledProcessError as exc:
-            LOG.error("create command failed: %s", (exc.stderr or "").strip())
-            self._json(502, {"error": "create command failed", "stderr": exc.stderr})
+            self._json(500, {"error": f"tmux could not open a placeholder session: {(exc.stderr or '').strip()}"})
             return
-        if not session:
-            self._json(500, {"error": "session not found after create", "branch": branch})
-            return
-        session = attach_session(session, branch)
-        self._json(200, {"found": True, "spawned": True, "branch": branch, "session": session})
+        self._json(202 if result.get("spawning") else 200, result)
 
     def log_message(self, fmt: str, *args) -> None:  # noqa: A003
         LOG.info("%s - %s", self.address_string(), fmt % args)
