@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PR → tmux bridge
 // @namespace    https://github.com/matthieudesprez/pr-tmux-bridge
-// @version      0.6.0
+// @version      0.6.1
 // @description  Jump from a GitHub PR or a Slack thread to its tmux session, or spawn a worktree session.
 // @match        https://github.com/*/*/pull/*
 // @match        https://app.slack.com/*
@@ -235,6 +235,9 @@
 		const ITEM_CLASS = "pr-tmux-bridge-slack-item";
 		const TOOLBAR_CLASS = "pr-tmux-bridge-slack-toolbar";
 		const MORE_ACTIONS_SELECTOR = '[data-qa="more_message_actions"], button[aria-label="More actions"]';
+		// Activity, DMs and Later rows have their own "More actions" button, next to
+		// the one that clears the row. The icon stays out of those lists.
+		const SIDE_LIST_SELECTOR = ".p-activity_ia4_list_container, .p-view_sidebar";
 		const STATUS_CACHE_MS = 10000;
 		const statusCache = new Map();
 		const MESSAGE_SELECTOR =
@@ -393,11 +396,13 @@
 		function injectIntoToolbars() {
 			for (const moreButton of document.querySelectorAll(MORE_ACTIONS_SELECTOR)) {
 				if (moreButton.classList.contains(TOOLBAR_CLASS)) continue;
+				if (moreButton.closest(SIDE_LIST_SELECTOR)) continue;
 				const wrapper = moreButton.parentElement;
 				if (!wrapper) continue;
 				const anchor = wrapper.children.length === 1 && wrapper.parentElement ? wrapper : moreButton;
 				if (anchor.parentElement.querySelector(`.${TOOLBAR_CLASS}`)) continue;
-				const message = moreButton.closest(MESSAGE_SELECTOR) || hoveredMessage;
+				const isMessageToolbar = moreButton.matches('[data-qa="more_message_actions"]');
+				const message = moreButton.closest(MESSAGE_SELECTOR) || (isMessageToolbar ? hoveredMessage : null);
 				const info = message && messageInfo(message);
 				if (!info) continue;
 				anchor.before(buildToolbarButton(moreButton, info));
